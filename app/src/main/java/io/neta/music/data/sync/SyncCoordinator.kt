@@ -297,7 +297,7 @@ class SyncCoordinator(
             val remoteFile = provider.read(token, account.remoteId)
             val remote = SyncJson.decode(remoteFile.content)
             val local = localSnapshot()
-            val base = syncDao.base(account.provider)?.snapshot?.let { raw ->
+            val base = readBaseSnapshot(account.provider)?.let { raw ->
                 runCatching { SyncJson.format.decodeFromString<SyncSnapshot>(raw) }.getOrNull()
             }
             if (base == null) {
@@ -1693,6 +1693,20 @@ class SyncCoordinator(
         syncDao.putAccount(account.copy(updatedAt = System.currentTimeMillis()))
     }
 
+    /**
+     * 读同步基线。基线是整份同步文件 JSON，歌单多时可达数 MB；直接 `SELECT *`
+     * 会让 SQLite 把整行塞进 CursorWindow，超过约 2 MB 就抛
+     * “Row too big to fit into CursorWindow”，同步会一直失败。
+     * 这里先取字符长度，再按字符分块取回拼接，单块远小于窗口上限。
+     * 返回 null 表示没有基线（首次同步）；空串表示基线为空。
+     */
+    private suspend fun readBaseSnapshot(accountId: String): String? {
+        val total = syncDao.baseSnapshotLength(accountId) ?: return null
+        return readChunkedText(total, BASE_SNAPSHOT_CHUNK_CHARS) { offset, size ->
+            syncDao.baseSnapshotChunk(accountId, offset, size)
+        }
+    }
+
     private suspend fun saveBase(snapshot: SyncSnapshot, revision: String) {
         val account = syncDao.accountOnce() ?: return
         syncDao.putBase(
@@ -1756,7 +1770,35 @@ class SyncCoordinator(
         const val LOCAL_CHANGE_DEBOUNCE_MS = 1_000L
         const val SCREEN_PULL_STALE_MS = 30_000L
         private const val MAX_PUSH_ROUNDS = 3
+        // 分块读基线的字符数：中文按 UTF-8 约 3 字节/字，256K 字符仍远低于 2 MB 的 CursorWindow 上限
+        private const val BASE_SNAPSHOT_CHUNK_CHARS = 256 * 1024
     }
+}
+
+/**
+ * 把超过 CursorWindow 单行上限的大文本按字符分块读全，用于同步基线这类整份 JSON。
+ *
+ * [length] 是 SQLite `length()` 的结果，[read] 的 offset/size 是 SQLite `substr()` 的参数，
+ * 两边数的都是 **Unicode 码位**；而 Kotlin `String.length` 数的是 **UTF-16 码元**。
+ * 一个非 BMP 字符（emoji、CJK 扩展区等）在 SQLite 里算 1 个字符、在 Kotlin 里算 2 个，
+ * 所以推进 offset 必须按码位算——用 `chunk.length` 每跨一次块边界就会多跳 1 个字符，
+ * 静默丢字，拼回来的 JSON 解析失败后会一路掉进「首次同步」分支。
+ */
+internal suspend fun readChunkedText(
+    length: Int,
+    chunkChars: Int,
+    read: suspend (offset: Int, size: Int) -> String?,
+): String? {
+    if (length <= 0) return ""
+    val out = StringBuilder(length)
+    var offset = 1 // SQLite substr 的下标从 1 开始
+    while (offset <= length) {
+        val chunk = read(offset, chunkChars) ?: return null
+        if (chunk.isEmpty()) break
+        out.append(chunk)
+        offset += chunk.codePointCount(0, chunk.length)
+    }
+    return out.toString()
 }
 
 /** 进入页面时是否值得拉取：比前台 15 分钟阈值短得多，但避免页面切换连续请求。 */

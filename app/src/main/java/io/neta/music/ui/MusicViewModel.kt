@@ -54,6 +54,7 @@ import io.neta.music.data.DOWNLOAD_FAILED
 import io.neta.music.data.DownloadRecord
 import io.neta.music.data.ListenTaskState
 import io.neta.music.data.native.SodaApplyFreeVipResult
+import io.neta.music.data.native.SodaLoginExpiredException
 import io.neta.music.data.native.SodaWelfareInfo
 import io.neta.music.data.native.SodaProvider
 import io.neta.music.data.native.SodaWelfare
@@ -330,6 +331,11 @@ data class MusicUiState(
     val loginStatus: String = "",
     val loginProviderId: String = "",
     val accountProfiles: Map<String, AccountProfile> = emptyMap(),
+    /**
+     * 登录态已失效的平台（汽水扫码会话过期后会出现在这里）：账号卡显示
+     * 「登录已过期，请重新扫码」，别让一行「已登录」挂在那儿。
+     */
+    val loginExpiredProviders: Set<String> = emptySet(),
     val sourcePickerTrack: CanonicalTrack? = null,
     val sourcePickerQueue: List<CanonicalTrack> = emptyList(),
     val sourcePickerBusy: String = "",
@@ -519,6 +525,11 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private val _accountProfiles = MutableStateFlow<Map<String, AccountProfile>>(emptyMap())
     val accountProfiles: StateFlow<Map<String, AccountProfile>> = _accountProfiles
     private val accountInfoJobs = ConcurrentHashMap<String, Job>()
+    /**
+     * 账号资料读取失败且原因是登录态失效的平台（汽水扫码会话几天后就会过期）。
+     * 设置页的账号卡据此显示「登录已过期，请重新扫码」；重新登上或换 Cookie 后清除。
+     */
+    private val _loginExpired = MutableStateFlow<Set<String>>(emptySet())
     /** 上次成功拉到的账号资料（落盘那份），用来判断要不要重新拉；内存里留一份不反复读盘。 */
     private var accountProfileCache: Map<String, CachedAccountProfile> = emptyMap()
 
@@ -617,10 +628,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         base,
         settingsState,
         _accountProfiles,
+        _loginExpired,
         io.neta.music.playback.CrossfadeStatus.report,
-    ) { ui, settings, profiles, report ->
+    ) { ui, settings, profiles, loginExpired, report ->
         ui.copy(
             crossfadeReport = report,
+            loginExpiredProviders = loginExpired,
             providerId = settings.provider,
             chartsSource = settings.chartsSource,
             playlistsSource = settings.playlistsSource,
@@ -777,6 +790,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                     if (cookie.isBlank()) {
                         accountInfoJobs.remove(id)?.cancel()
                         _accountProfiles.update { it - id }
+                        _loginExpired.update { it - id }
                         accountProfileCache = accountProfileCache - id
                         viewModelScope.launch { app.accountProfiles.remove(id) }
                     } else {
@@ -3216,7 +3230,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 libraryDao.replaceEntries(
                     target.id,
                     songs.distinctBy { it.key }.mapIndexed { index, song ->
-                        PlaylistEntryEntity(target.id, index, song.key, json.encodeToString(song))
+                        PlaylistEntryEntity(target.id, index, song.key, json.encodeToString(song.forStorage()))
                     },
                 )
                 libraryDao.markDirty(target.id, now)
@@ -3482,30 +3496,66 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         }
         val url = ready.url
         // 只用这次取流拿到的真实后缀，不再拿搜索结果的元数据猜
-        val extension = listOf(
+        fun extensionOf(streamUrl: String) = listOf(
             ready.source.song.ext,
-            Uri.parse(url).path?.let { File(it).extension }.orEmpty(),
+            Uri.parse(streamUrl).path?.let { File(it).extension }.orEmpty(),
         ).firstOrNull { it.isNotBlank() }?.lowercase() ?: "mp3"
-        val file = targetFile(extension)
-        val temp = File(directory, "${file.name}.part")
-        val size = try {
-            withContext(Dispatchers.IO) {
-                temp.delete()
-                if (url.startsWith("file:")) {
-                    val cached = File(Uri.parse(url).path.orEmpty())
+        var streamUrl = url
+        var file = targetFile(extensionOf(streamUrl))
+        var temp = File(directory, "${file.name}.part")
+        // 把这条地址落到临时文件；地址被 CDN 拒绝时抛 StreamRejected，交给调用方重新取流
+        suspend fun fetchInto(target: File) = withContext(Dispatchers.IO) {
+            target.delete()
+            when {
+                streamUrl.startsWith("file:") -> {
+                    val cached = File(Uri.parse(streamUrl).path.orEmpty())
                     if (!cached.isFile) error("本地缓存文件不存在")
-                    cached.copyTo(temp, overwrite = true)
-                } else {
+                    // 在线播放清单（Apple 整曲重写出来的 .m3u8）不是音频文件，存下来也放不了
+                    if (cached.extension.lowercase(Locale.ROOT) in PLAYLIST_EXTENSIONS) {
+                        error("这个音源只能在线播放，没有可下载的音频文件")
+                    }
+                    cached.copyTo(target, overwrite = true)
+                }
+                else -> {
                     // B 站的音频字节在 *.bilivideo.com 上，不带 Referer 和浏览器档 UA 就是 403
                     // （播放侧那套工厂管不到这里，这次下载是自己发的请求）
-                    val builder = Request.Builder().url(url)
-                    BilibiliCdn.headers(url).forEach { (name, value) -> builder.header(name, value) }
+                    val builder = Request.Builder().url(streamUrl)
+                    BilibiliCdn.headers(streamUrl).forEach { (name, value) -> builder.header(name, value) }
                     http.newCall(builder.build()).execute().use { response ->
+                        // 401/403/404/410 基本都是这条地址本身失效（签名地址过期、换过账号、
+                        // CDN 换了节点），不是这首歌不能下：重新取一遍地址再试
+                        if (response.code in STREAM_RETRY_CODES) {
+                            throw StreamRejected(response.code, response.message)
+                        }
                         if (!response.isSuccessful) error("下载失败：${response.code} ${response.message}")
-                        temp.outputStream().use { output -> response.body.byteStream().copyTo(output) }
+                        target.outputStream().use { output -> response.body.byteStream().copyTo(output) }
                     }
                 }
-                if (temp.length() <= 0L) error("下载到的文件为空")
+            }
+            if (target.length() <= 0L) error("下载到的文件为空")
+        }
+        val size = try {
+            withContext(Dispatchers.IO) {
+                try {
+                    fetchInto(temp)
+                } catch (rejected: StreamRejected) {
+                    // 清掉解析器和平台两侧的地址缓存再取一次：不清的话命中的还是被拒的那条
+                    val fresh = runCatching {
+                        resolver.invalidate(ready.source)
+                        app.repository.invalidateStreamUrls(ready.source.providerId)
+                        resolvePlayable(canonicalForSong(song), forDownload = true)
+                    }.getOrNull()?.resolution as? Resolution.Ready
+                    val freshUrl = fresh?.url?.takeIf { it.isNotBlank() && it != streamUrl }
+                    if (freshUrl == null) {
+                        error("下载失败：${rejected.code} ${rejected.message}，这首歌可能已下架或需要会员")
+                    }
+                    streamUrl = freshUrl
+                    // 新地址的后缀可能和上一条不一样，文件名跟着换；上一个半成品文件别留着
+                    temp.delete()
+                    file = targetFile(extensionOf(freshUrl))
+                    temp = File(directory, "${file.name}.part")
+                    fetchInto(temp)
+                }
                 // 先写临时文件再改名：重下失败也不会把上一次下好的同名文件截断
                 if (!temp.renameTo(file)) error("无法保存文件")
                 file.length()
@@ -3522,12 +3572,12 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             message(text, error = true)
             return
         }
-        val stored = song.copy(url = "", ext = extension, bitrate = ready.source.song.bitrate, size = size)
+        val stored = song.copy(url = "", ext = extensionOf(streamUrl), bitrate = ready.source.song.bitrate, size = size)
         dao.saveDownload(
             DownloadRecord(song.key, json.encodeToString(stored), file.absolutePath, DOWNLOAD_DONE, System.currentTimeMillis())
         )
         if (previous != null && previous.path != file.absolutePath) File(previous.path).delete()
-        message("已下载「${song.title}」（${extension.uppercase(Locale.ROOT)}）")
+        message("已下载「${song.title}」（${extensionOf(streamUrl).uppercase(Locale.ROOT)}）")
     }
 
     /** 下载失败留下一条可见的记录，下载页能提示原因并直接重试；上一次已经下好的保持原样。 */
@@ -4551,6 +4601,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         val reasons = attempts.map { it.reason }
         val tried = attempts.map { it.source.providerName }.distinct()
         return when {
+            // 汽水扫码会话过期：把「请重新扫码」说到前面，技术原文只在日志里
+            reasons.any { it.contains("登录已过期") } ->
+                reasons.first { it.contains("登录已过期") }.substringBefore("（")
             reasons.any { it.contains("签名器") } -> reasons.first { it.contains("签名器") }
             reasons.any { it.contains("登录") || it.contains("会员") } -> "这首歌需要登录或会员后才能播放"
             reasons.any { it.contains("试听") } -> "只有试听片段可用，请在设置中允许试听"
@@ -4752,7 +4805,8 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                             sourceKey = source.song.key,
                             canonicalId = track.id,
                             providerId = source.providerId,
-                            payload = json.encodeToString(source.song),
+                            // 取流地址不落库：短时效签名地址，下次多半已过期，见 Song.forStorage
+                            payload = json.encodeToString(source.song.forStorage()),
                             matchScore = source.matchScore,
                             matchMethod = source.matchMethod.name,
                             availability = availabilityOf(source, cookieFor(source.providerId)).name,
@@ -5263,11 +5317,20 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
     private fun startProgress() {
         progressJob = viewModelScope.launch {
             var ticks = 0
+            var mismatchTicks = 0
             while (true) {
                 controller?.let {
                     // 从磁盘接上、还没装进播放器的队列：进度停在存下来的位置
                     if (dormant != null && it.mediaItemCount == 0) return@let
                     val key = base.value.current?.key.orEmpty()
+                    // 播放器已经换到下一首、current 还是上一首（换歌回调之后 onEvents 才更新）：这几拍读到的是新歌的进度，
+                    // 配着上一首的歌词会把歌词拉回开头再换走。进度停在上一拍等歌换过来，最多等 MISMATCH_HOLD_TICKS 拍
+                    val itemKey = it.currentMediaItem?.mediaId.orEmpty()
+                    if (itemKey.isNotEmpty() && key.isNotEmpty() && itemKey != key && mismatchTicks < MISMATCH_HOLD_TICKS) {
+                        mismatchTicks++
+                        return@let
+                    }
+                    mismatchTicks = 0
                     val raw = it.currentPosition.coerceAtLeast(0)
                     val now = SystemClock.elapsedRealtime()
                     val clock = progressClock
@@ -6513,6 +6576,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         if (cookie.isBlank()) {
             accountInfoJobs.remove(providerId)?.cancel()
             _accountProfiles.update { it - providerId }
+            _loginExpired.update { it - providerId }
             accountProfileCache = accountProfileCache - providerId
             app.accountProfiles.remove(providerId)
         } else {
@@ -6539,7 +6603,18 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             val cached = accountProfileCache[providerId]
             if (!force && cached != null && !cached.isStale()) return@launch
             repeat(ACCOUNT_INFO_ATTEMPTS) { attempt ->
-                val info = runCatching { app.repository.accountInfo(providerId, cookie) }.getOrNull()
+                // 直接找平台要：repository 那层把异常吞成 null，分不出「网络不通」和「登录已过期」
+                val result = runCatching {
+                    io.neta.music.data.native.NativeProviders.get(providerId)?.accountInfo(cookie)
+                }
+                val info = result.getOrNull()
+                val expired = result.exceptionOrNull() is SodaLoginExpiredException
+                // 只在「确定失效」时置位、「确定还好」时清除：网络不通不该把失效标记擦掉
+                if (expired) {
+                    _loginExpired.update { it + providerId }
+                } else if (info != null) {
+                    _loginExpired.update { it - providerId }
+                }
                 // 只要接口通了就算成功：Apple 只给订阅状态，昵称和头像是空的，
                 // 那种平台的昵称退回平台名，会员等级照样要显示出来
                 if (info != null) {
@@ -6581,6 +6656,17 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
                 else -> "汽水签名器已保存"
             },
         )
+    }
+
+    /**
+     * 重置汽水扫码登录的设备身份（passport 的 `device_id` / `install_id`）。
+     * 身份被服务端风控盯上时（扫码后一路 `error_code=7`、会话几天就失效）换一份新的；
+     * 换了之后当前登录态多半会失效，要重新扫码。
+     */
+    fun resetSodaLoginDevice() = viewModelScope.launch {
+        val (deviceId, installId) = app.settings.resetSodaLoginDevice()
+        SodaProvider.configureLoginDevice(deviceId, installId)
+        message("已重置汽水登录设备，下次扫码用新设备身份")
     }
 
     /**
@@ -7292,6 +7378,21 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         const val MAX_INSTALL_PERMISSION_ATTEMPTS = 2
 
         /**
+         * 下载时这些状态码说明这条取流地址本身失效了（签名地址过期、CDN 换了节点、
+         * 账号换过），不是这首歌不能下：重新取一遍地址再试一次。
+         */
+        val STREAM_RETRY_CODES = setOf(401, 403, 404, 410)
+
+        /**
+         * 取流地址被 CDN 拒绝。抛出来让下载逻辑清掉缓存重新取流，别把原始状态码直接
+         * 当成交给用户的错误——「下载失败：403 Forbidden」对用户没有任何可操作的线索。
+         */
+        class StreamRejected(val code: Int, message: String) : Exception("$code $message")
+
+        /** 播放清单的后缀：这些文件是给播放器读的，不是音频本身，不能当下载结果。 */
+        val PLAYLIST_EXTENSIONS = setOf("m3u8", "m3u")
+
+        /**
          * 切歌时必须重新走一遍解析的来源：这些平台列表里给的 url 不是能直接放的流。
          * 见 [preferredSong]——不清掉 url，onMediaItemTransition 会把它当成已有地址直接放。
          */
@@ -7337,6 +7438,9 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
         /** 播放器新报的进度和本地外推差这么多才重新对齐，避免把正常的会话推送误差变成跳变。 */
         const val POSITION_RESYNC_MS = 300L
+
+        /** 播放器和 current 对不上时进度最多停这么多拍（每拍 PROGRESS_TICK_MS），再对不上就照常走，不会一直卡住。 */
+        const val MISMATCH_HOLD_TICKS = 15
 
         /** 继续播放最多往后试几首、总共等多久：系统要求前台服务 10 秒内起来。 */
         const val RESUME_TRIES = 3
