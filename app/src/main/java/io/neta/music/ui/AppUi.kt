@@ -100,6 +100,7 @@ import io.neta.music.aggregate.TrackSource
 import io.neta.music.aggregate.availabilityOf
 import io.neta.music.data.CrossfadeAnimation
 import io.neta.music.data.CrossfadeMode
+import io.neta.music.data.AutoPlayContent
 import io.neta.music.data.native.AudioQuality
 import io.neta.music.data.DownloadRecord
 import io.neta.music.data.MiniPlayerTarget
@@ -307,6 +308,15 @@ class MusicActions(private val model: MusicViewModel) {
     fun resetSources() = model.resetSources()
     fun setStartupTab(route: String) = model.setStartupTab(route)
     fun setAutoPlayOnLaunch(value: Boolean) = model.setAutoPlayOnLaunch(value)
+    fun setAutoPlayContent(value: AutoPlayContent) = model.setAutoPlayContent(value)
+    /** 「启动后播放」面板用：各选项现在能不能选、能选哪些平台。 */
+    suspend fun autoPlayOptions(): MusicViewModel.AutoPlayOptions = model.autoPlayOptions()
+    suspend fun autoPlayCharts(provider: String): Result<List<MusicViewModel.AutoPlayPick>> = model.autoPlayCharts(provider)
+    suspend fun autoPlayModes(provider: String): Result<List<MusicViewModel.AutoPlayPick>> = model.autoPlayModes(provider)
+    suspend fun autoPlayCloudPlaylists(provider: String): Result<List<MusicViewModel.AutoPlayPick>> =
+        model.autoPlayCloudPlaylists(provider)
+    suspend fun autoPlayAlbums(provider: String, keyword: String): Result<List<MusicViewModel.AutoPlayPick>> =
+        model.autoPlayAlbums(provider, keyword)
     fun setAutoLyricsIdle(value: Boolean) = model.setAutoLyricsIdle(value)
     fun setAutoLyricsIdleSeconds(value: Int) = model.setAutoLyricsIdleSeconds(value)
     fun setSwcDoubleNextEnabled(value: Boolean) = model.setSwcDoubleNextEnabled(value)

@@ -156,6 +156,56 @@ enum class CrossfadeAnimation(val label: String) {
     Outline("封面描边"),
 }
 
+/** 「启动后播放」选的是哪一类内容。 */
+@Serializable
+enum class AutoPlayKind(val label: String) {
+    Resume("继续播放"),
+    HotChart("热歌榜"),
+    NewChart("新歌榜"),
+    Chart("自选榜单"),
+    Favorites("我的收藏"),
+    History("最近播放"),
+    Playlist("自建歌单"),
+    LocalMusic("本地音乐"),
+    QuickListen("随便听听"),
+    Mode("指定听歌模式"),
+    Artist("固定歌手"),
+    Genre("固定风格或场景"),
+    CloudPlaylist("平台歌单"),
+    Album("指定专辑"),
+    ;
+
+    /** 内容会变的几类（榜单、点歌）：启动时重新取，亮屏时过期了也重新取。其余几类亮屏只接着放。 */
+    val renews: Boolean
+        get() = this == HotChart || this == NewChart || this == Chart || this == Artist || this == Genre
+}
+
+/** 「启动后播放」选的内容；[kind] 之外的字段只对部分选项有意义。 */
+@Serializable
+data class AutoPlayContent(
+    val kind: AutoPlayKind = AutoPlayKind.Resume,
+    /** 平台：自选榜单、指定听歌模式、平台歌单、指定专辑用。 */
+    val provider: String = "",
+    /** 榜单、歌单或专辑的 ID：自选榜单、自建歌单、平台歌单、指定专辑用。 */
+    val id: String = "",
+    /** 选的时候记下的名字，只用来显示。 */
+    val name: String = "",
+    /** 固定歌手、固定风格或场景的关键词。 */
+    val keyword: String = "",
+    /** 指定听歌模式选定的那个模式，起播要用它的全部信息。 */
+    val mode: ListeningMode? = null,
+) {
+    /** 存下来的内容够不够用：缺平台、缺 ID、缺关键词的当成没选，启动时按「继续播放」处理。 */
+    val valid: Boolean
+        get() = when (kind) {
+            AutoPlayKind.Chart, AutoPlayKind.CloudPlaylist, AutoPlayKind.Album -> provider.isNotBlank() && id.isNotBlank()
+            AutoPlayKind.Playlist -> id.isNotBlank()
+            AutoPlayKind.Mode -> mode != null
+            AutoPlayKind.Artist, AutoPlayKind.Genre -> keyword.isNotBlank()
+            else -> true
+        }
+}
+
 /** 折叠屏桌面姿态（半开、竖着立起来的那一半）播放页上半屏放什么；下半屏固定是控制。 */
 enum class TabletopTop { Lyrics, Cover, Clock }
 
@@ -177,6 +227,7 @@ class SettingsStore(private val context: Context) {
     private val playlistsSourceKey = stringPreferencesKey("playlists_source")
     private val startupTabKey = stringPreferencesKey("startup_tab")
     private val autoPlayOnLaunchKey = booleanPreferencesKey("auto_play_on_launch")
+    private val autoPlayContentKey = stringPreferencesKey("auto_play_content")
     private val playlistsModeKey = stringPreferencesKey("playlists_mode")
     private val listenGroupKey = stringPreferencesKey("listen_group")
     private val themeKey = stringPreferencesKey("theme")
@@ -284,6 +335,10 @@ class SettingsStore(private val context: Context) {
             playlistsSource = values[playlistsSourceKey] ?: "",
             startupTab = values[startupTabKey] ?: "",
             autoPlayOnLaunch = values[autoPlayOnLaunchKey] ?: true,
+            // 读不出来、类型认不得都按「继续播放」：老版本没有这一项，降级回来也不该崩
+            autoPlayContent = runCatching {
+                json.decodeFromString<AutoPlayContent>(values[autoPlayContentKey] ?: "")
+            }.getOrDefault(AutoPlayContent()),
             playlistsMode = values[playlistsModeKey] ?: "",
             listenGroup = values[listenGroupKey] ?: "",
             theme = values[themeKey] ?: "system",
@@ -387,6 +442,9 @@ class SettingsStore(private val context: Context) {
     suspend fun playlistsSource(value: String) = context.dataStore.edit { it[playlistsSourceKey] = value }
     suspend fun startupTab(value: String) = context.dataStore.edit { it[startupTabKey] = value }
     suspend fun autoPlayOnLaunch(value: Boolean) = context.dataStore.edit { it[autoPlayOnLaunchKey] = value }
+    suspend fun autoPlayContent(value: AutoPlayContent) = context.dataStore.edit {
+        it[autoPlayContentKey] = json.encodeToString(value)
+    }
     suspend fun playlistsMode(value: String) = context.dataStore.edit { it[playlistsModeKey] = value }
     suspend fun listenGroup(value: String) = context.dataStore.edit { it[listenGroupKey] = value }
     suspend fun theme(value: String) = context.dataStore.edit { it[themeKey] = value }
@@ -707,8 +765,10 @@ data class AppSettings(
     val playlistsSource: String = "",
     /** 冷启动打开的顶层入口（TopTab.route），空表示默认「榜单」。 */
     val startupTab: String = "",
-    /** 打开应用时从上次的歌曲和进度续播；默认开启。 */
+    /** 打开应用时自动开始播放；默认开启。放什么见 [autoPlayContent]。 */
     val autoPlayOnLaunch: Boolean = true,
+    /** 启动后自动播放放什么；默认接着上次的歌曲和进度。 */
+    val autoPlayContent: AutoPlayContent = AutoPlayContent(),
     /** 歌单页上次用的浏览方式（PlaylistMode 名字），空表示默认「推荐」。 */
     val playlistsMode: String = "",
     /** 听歌模式页上次选的分组，空表示「全部」。 */

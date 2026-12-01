@@ -578,9 +578,15 @@ internal fun PlaybackSettingsScreen(
                 onCheckedChange = actions::setAutoPlayOnLaunch,
                 index = 0,
                 count = 1,
-                summary = "打开应用后，从上次的歌曲和进度继续播放",
+                summary = "打开应用后自动开始播放，放什么在下面选",
                 icon = Icons.Filled.MusicNote,
             )
+        }
+        // 和本页其他从属选项一样：总开关关着就不显示
+        if (state.autoPlayOnLaunch) {
+            item(key = "autoPlayContent", contentType = "settingRow") {
+                AutoPlayContentRow(state, actions)
+            }
         }
         item(key = "swcHead", contentType = "sectionHeader") { SectionLabel("方向盘控制") }
         item(key = "swcNext", contentType = "switch") {

@@ -66,6 +66,8 @@ import io.neta.music.data.LyricsBackgroundMode
 import io.neta.music.data.RhythmIntensity
 import io.neta.music.data.TabletopTop
 import io.neta.music.data.ListeningMode
+import io.neta.music.data.AutoPlayContent
+import io.neta.music.data.AutoPlayKind
 import io.neta.music.data.MiniPlayerTarget
 import io.neta.music.data.Playlist
 import io.neta.music.aggregate.TrackNormalizer
@@ -131,6 +133,7 @@ import io.neta.music.playback.SavedCursor
 import io.neta.music.playback.SavedPlayback
 import io.neta.music.playback.SessionLyricsSnapshot
 import io.neta.music.playback.VolumeNormalization
+import io.neta.music.widget.ModeStore
 import io.neta.music.widget.PlaybackSnapshot
 import io.neta.music.widget.SearchRequest
 import io.neta.music.widget.WidgetHub
@@ -239,6 +242,8 @@ data class MusicUiState(
     /** 冷启动打开的顶层入口（TopTab.route），空表示还没读到设置。 */
     val startupTab: String = "",
     val autoPlayOnLaunch: Boolean = true,
+    /** 启动后自动播放放什么；见 [AppSettings.autoPlayContent]。 */
+    val autoPlayContent: AutoPlayContent = AutoPlayContent(),
     /** 主界面无操作自动进歌词页：闲置计时和起播跳转共用这一个开关。 */
     val autoLyricsIdle: Boolean = false,
     /** 主界面多少秒无操作后自动进歌词页。 */
@@ -639,6 +644,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
             playlistsSource = settings.playlistsSource,
             startupTab = settings.startupTab,
             autoPlayOnLaunch = settings.autoPlayOnLaunch,
+            autoPlayContent = settings.autoPlayContent,
             autoLyricsIdle = settings.autoLyricsIdle,
             autoLyricsIdleSeconds = settings.autoLyricsIdleSeconds,
             swcDoubleNextEnabled = settings.swcDoubleNextEnabled,
@@ -1146,13 +1152,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         openPlayer: Boolean = true,
     ): String? {
         app.carMedia?.cancelResume()
-        val songs = runCatching { app.repository.listeningModeSongs(providerId, cookie, mode) }.getOrElse {
-            if (it is CancellationException) throw it
-            return it.message ?: "听歌模式读取失败"
-        }
-        if (songs.isEmpty()) return "「${mode.name}」暂时没有歌曲"
-        // 给队列里的歌打上模式标记：换队列后靠它判断还要不要继续续流
-        val marked = songs.map { it.copy(extra = it.extra + (FEED_MARK to mode.id)) }
+        val marked = listeningFeedQueue(providerId, mode, cookie).getOrElse { return it.message ?: "听歌模式读取失败" }
         val feed = ActiveFeed(providerId, mode, cookie)
         if (openPlayer) {
             play(marked.first(), marked)
@@ -1163,6 +1163,22 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
         _playlists.update { it.copy(listenActive = mode.id) }
         message("已开启「${mode.name}」")
         return null
+    }
+
+    /**
+     * 听歌模式起播要装进队列的歌：取一批，给它们打上模式标记（换队列后靠它判断还要不要继续续流）。
+     * 启动时的自动播放也走这里：取歌和起播分两步，中间才来得及看用户有没有点别的歌。
+     */
+    private suspend fun listeningFeedQueue(providerId: String, mode: ListeningMode, cookie: String): Result<List<Song>> {
+        val songs = try {
+            app.repository.listeningModeSongs(providerId, cookie, mode)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return Result.failure(error)
+        }
+        if (songs.isEmpty()) return Result.failure(IllegalStateException("「${mode.name}」暂时没有歌曲"))
+        return Result.success(songs.map { it.copy(extra = it.extra + (FEED_MARK to mode.id)) })
     }
 
     /** 把 activeFeed（含正在续取的状态）同步到 [MusicUiState.listeningFeed]；activeFeed 换了、appending 变了都要调。 */
@@ -5884,30 +5900,395 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun autoPlayOnReturn() = launchAutoPlay(respectUserPause = true)
 
-    /** 重复调用无副作用：设置关着、本来就在播或没队列可接就什么都不做。 */
+    /**
+     * 重复调用无副作用：设置关着、本来就在播或没队列可接就什么都不做。
+     * 放什么看「启动后播放」：启动时按所选内容重新取；亮屏、回前台只在换新类的内容过期后才重取。
+     */
     private fun launchAutoPlay(respectUserPause: Boolean) {
         viewModelScope.launch {
-            if (!app.settings.state.first().autoPlayOnLaunch) return@launch
+            val settings = app.settings.state.first()
+            if (!settings.autoPlayOnLaunch) return@launch
             // 车机媒体静音（或因静音暂停）时不自动开播：解除静音时静音联动自己会接上
             if (app.carMedia?.let { it.isMuted == true || it.isPausedForMute } == true) return@launch
-            val player = awaitController() ?: return@launch
+            // 启动那一次多等一会儿：冷启动时主线程忙着出首帧，播放服务可能十几秒才连上；
+            // 只等 5 秒的话机器一慢「启动时自动播放」就整个落空。亮屏、回前台照旧只等 5 秒。
+            val player = awaitController(if (respectUserPause) CONTROLLER_TIMEOUT_MS else AUTO_PLAY_CONTROLLER_TIMEOUT_MS)
+                ?: return@launch
             restoreJob?.await()
+            // 一次自动内容起播还在进行（取内容、重试或解析）：新的触发不重复起播，也不取消它
+            if (autoPlayJob?.isActive == true) return@launch
             if (player.playWhenReady) return@launch
             // interruptedBySystem 记着最近一次暂停是谁按的：只有被系统打断的回来才接
             if (respectUserPause && !interruptedBySystem) return@launch
-            // 自动接续不算用户起播，别让它触发「主界面起播进歌词页」
-            autoLyricsSuppressUntil = SystemClock.elapsedRealtime() + AUTO_LYRICS_SUPPRESS_MS
-            if (dormant != null && player.mediaItemCount == 0) {
-                launchResume()
-            } else if (player.mediaItemCount > 0) {
-                when (player.playbackState) {
-                    Player.STATE_IDLE -> player.prepare()
-                    Player.STATE_ENDED -> player.seekToDefaultPosition()
-                }
-                player.play()
+            // 存下来的内容不够用（歌单被删、缺关键词）就当没选，接着上次的放
+            val content = settings.autoPlayContent.takeIf { it.valid } ?: AutoPlayContent()
+            if (content.kind != AutoPlayKind.Resume && (!respectUserPause || autoPlayStale(content))) {
+                startAutoPlayContent(content)
+            } else {
+                resumeForAutoPlay(player)
             }
         }
     }
+
+    /** 接着上次的放：播放器是空的就从磁盘接上的那份起播，有队列的从中断处继续。 */
+    private fun resumeForAutoPlay(player: MediaController) {
+        // 自动接续不算用户起播，别让它触发「主界面起播进歌词页」
+        autoLyricsSuppressUntil = SystemClock.elapsedRealtime() + AUTO_LYRICS_SUPPRESS_MS
+        if (dormant != null && player.mediaItemCount == 0) {
+            launchResume()
+        } else if (player.mediaItemCount > 0) {
+            when (player.playbackState) {
+                Player.STATE_IDLE -> player.prepare()
+                Player.STATE_ENDED -> player.seekToDefaultPosition()
+            }
+            player.play()
+        }
+    }
+
+    /** 正在进行的自动内容起播（取内容、重试、解析）；亮屏和回前台撞上它时不再另起一次。 */
+    private var autoPlayJob: Job? = null
+
+    /** 最近一次自动起播的是哪份内容、装进了哪一代队列（[MusicUiState.queueId]）、什么时候。只记在内存里。 */
+    private data class AutoPlayMark(val kind: AutoPlayKind, val provider: String, val id: String, val queueId: Int, val at: Long)
+    private var autoPlayMark: AutoPlayMark? = null
+
+    /**
+     * 换新类的内容（榜单、点歌）亮屏时要不要重新取：当前队列还是这次自动起播的那份、并且过了有效期才重取。
+     * 用户中途自己点过别的队列就不算了，照常接着放，不抢。
+     */
+    private fun autoPlayStale(content: AutoPlayContent): Boolean {
+        if (!content.kind.renews) return false
+        val mark = autoPlayMark ?: return false
+        val sameQueue = mark.kind == content.kind && mark.provider == content.provider && mark.id == content.id &&
+            mark.queueId == base.value.queueId
+        return sameQueue && System.currentTimeMillis() - mark.at > AUTO_PLAY_FRESH_MS
+    }
+
+    private fun startAutoPlayContent(content: AutoPlayContent) {
+        val job = viewModelScope.launch {
+            when (autoPlay(content)) {
+                AutoPlayOutcome.Started -> Unit
+                // 取内容期间用户自己点了歌，或外部点歌进来了：这次让路，不提示
+                AutoPlayOutcome.TakenOver -> AppLog.d("Player", "自动播放「${autoPlayLabel(content)}」作废：期间起了别的播放")
+                AutoPlayOutcome.Failed -> AppLog.w("Player", "自动播放「${autoPlayLabel(content)}」没成，已退回继续播放")
+            }
+        }
+        autoPlayJob = job
+        job.invokeOnCompletion { if (autoPlayJob === job) autoPlayJob = null }
+    }
+
+    private enum class AutoPlayOutcome { Started, TakenOver, Failed }
+
+    /** 自动起播要装进队列的歌；[feed] 非空说明这是听歌模式的起播，队列尾部要接着续推荐。 */
+    private data class AutoPlayQueue(val songs: List<Song>, val feed: ActiveFeed? = null)
+
+    private fun autoPlayLabel(content: AutoPlayContent): String =
+        listOf(content.kind.label, content.name.ifBlank { content.keyword }).filter { it.isNotBlank() }.joinToString(" ")
+
+    /**
+     * 按「启动后播放」的设置取一组歌，在后台换掉整份队列起播，做法和外部连续点歌一样：
+     * 不打开播放页、不改循环和随机。取不到内容就退回接着上次的放，还放不出来只留现有的错误提示。
+     */
+    private suspend fun autoPlay(content: AutoPlayContent): AutoPlayOutcome {
+        settingsReady.first { it }
+        // 取内容期间用户点了歌或外部点歌进来，起播编号会变：这次自动播放让路
+        val serial = startSerial
+        val queue = autoPlayQueue(content)
+        val player = controller ?: return AutoPlayOutcome.Failed
+        if (startSerial != serial || player.playWhenReady) return AutoPlayOutcome.TakenOver
+        if (queue == null) {
+            resumeForAutoPlay(player)
+            return AutoPlayOutcome.Failed
+        }
+        // 自动起播不算用户起播，别让它触发「主界面起播进歌词页」
+        autoLyricsSuppressUntil = SystemClock.elapsedRealtime() + AUTO_LYRICS_SUPPRESS_MS
+        val mine = startSerial
+        if (!playNow(queue.songs.first(), queue.songs, openPlayer = false, feed = queue.feed)) {
+            // 解析地址期间别人起了播，startTrack 会自己作废这一趟（起播编号不止加了一步），不算失败
+            val takenOver = startSerial != mine + 1 || player.playWhenReady
+            if (!takenOver) resumeForAutoPlay(player)
+            return if (takenOver) AutoPlayOutcome.TakenOver else AutoPlayOutcome.Failed
+        }
+        autoPlayMark = AutoPlayMark(content.kind, content.provider, content.id, base.value.queueId, System.currentTimeMillis())
+        // 界面上听歌模式的激活状态要和手动点那个模式一致
+        queue.feed?.let { feed -> _playlists.update { it.copy(listenActive = feed.mode.id) } }
+        awaitPlaybackStart()
+        AppLog.i("Player", "自动播放「${autoPlayLabel(content)}」，${queue.songs.size} 首")
+        return AutoPlayOutcome.Started
+    }
+
+    /** 取一次「启动后播放」的内容的结果。 */
+    private sealed interface AutoPlayLoad {
+        class Loaded(val songs: List<Song>, val feed: ActiveFeed? = null) : AutoPlayLoad
+
+        /** 没有内容（收藏是空的、歌单被删、要登录）：重试也没用。 */
+        object Empty : AutoPlayLoad
+
+        /** 网络、服务暂时不行，可以过一会儿再试。 */
+        class Unavailable(val reason: String) : AutoPlayLoad
+    }
+
+    /**
+     * 取「启动后播放」要放的一组歌。车机上电时常要先等几秒到几十秒网络才通，
+     * 暂时取不到的按 [AUTO_PLAY_RETRY_DELAYS_MS] 退避重试，总时长不超过 [AUTO_PLAY_RETRY_WINDOW_MS]。
+     */
+    private suspend fun autoPlayQueue(content: AutoPlayContent): AutoPlayQueue? {
+        val began = SystemClock.elapsedRealtime()
+        var attempt = 0
+        while (true) {
+            val load = try {
+                withTimeoutOrNull(AUTO_PLAY_LOAD_TIMEOUT_MS) { loadAutoPlay(content) } ?: AutoPlayLoad.Unavailable("读取超时")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                error.toAutoPlayLoad()
+            }
+            when (load) {
+                is AutoPlayLoad.Loaded -> return AutoPlayQueue(load.songs, load.feed)
+                AutoPlayLoad.Empty -> {
+                    AppLog.w("Player", "自动播放「${autoPlayLabel(content)}」没有内容")
+                    return null
+                }
+                is AutoPlayLoad.Unavailable -> {
+                    // 窗口里还剩多少时间（请求本身花掉的也算）：最后一次等待可以比计划短，把整个窗口用满，
+                    // 不然 30 秒那一档永远轮不到，实际只等一半就放弃了
+                    val remainingMs = AUTO_PLAY_RETRY_WINDOW_MS - (SystemClock.elapsedRealtime() - began)
+                    val plannedMs = AUTO_PLAY_RETRY_DELAYS_MS.getOrNull(attempt) ?: return null
+                    if (remainingMs <= 0) return null
+                    val waitMs = minOf(plannedMs, remainingMs)
+                    AppLog.w("Player", "自动播放「${autoPlayLabel(content)}」暂时取不到（${load.reason}），${waitMs / 1000} 秒后重试")
+                    attempt++
+                    delay(waitMs)
+                }
+            }
+        }
+    }
+
+    /** 取一次「启动后播放」的内容。 */
+    private suspend fun loadAutoPlay(content: AutoPlayContent): AutoPlayLoad {
+        return when (content.kind) {
+            AutoPlayKind.Resume -> AutoPlayLoad.Empty
+            AutoPlayKind.HotChart -> autoPlayChart(AutoPlayChart.Hot)
+            AutoPlayKind.NewChart -> autoPlayChart(AutoPlayChart.New)
+            AutoPlayKind.Chart -> fetchSongs { app.repository.topListSongs(content.provider, cookieFor(content.provider), content.id) }
+            AutoPlayKind.Favorites -> savedSongs("favorite")
+            AutoPlayKind.History -> savedSongs("history")
+            AutoPlayKind.Playlist -> localPlaylist(content.id)
+            AutoPlayKind.LocalMusic -> localMusic()
+            AutoPlayKind.QuickListen -> quickListenQueue()
+            AutoPlayKind.Mode -> modeQueue(content)
+            AutoPlayKind.Artist -> requestedQueue(content.keyword, SearchKind.Artist)
+            AutoPlayKind.Genre -> requestedQueue(content.keyword, SearchKind.Playlist)
+            AutoPlayKind.CloudPlaylist -> fetchSongs { app.repository.playlistSongs(content.provider, cookieFor(content.provider), content.id) }
+            AutoPlayKind.Album -> fetchSongs { app.repository.albumSongs(content.provider, cookieFor(content.provider), content.id) }
+        }
+    }
+
+    /** 接口报的错：原因里带「登录」的算没内容（重试没用），其余算暂时取不到。 */
+    private fun Throwable.toAutoPlayLoad(): AutoPlayLoad {
+        val reason = message ?: "读取失败"
+        return if ("登录" in reason) AutoPlayLoad.Empty else AutoPlayLoad.Unavailable(reason)
+    }
+
+    /** 发一次请求：超时、抛错都原样带回，调用方决定算没内容还是暂时取不到。 */
+    private suspend fun <T> autoPlayRequest(timeoutMs: Long = REQUEST_COLLECTION_LOAD_TIMEOUT_MS, request: suspend () -> List<T>): Result<List<T>> = try {
+        withTimeoutOrNull(timeoutMs) { withContext(Dispatchers.IO) { request() } }?.let { Result.success(it) }
+            ?: Result.failure(IllegalStateException("读取超时"))
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (error: Exception) {
+        Result.failure(error)
+    }
+
+    /** 取一组歌：读到了但是空的算没内容。 */
+    private suspend fun fetchSongs(request: suspend () -> List<Song>): AutoPlayLoad =
+        autoPlayRequest(request = request).fold(
+            { if (it.isEmpty()) AutoPlayLoad.Empty else AutoPlayLoad.Loaded(it) },
+            { it.toAutoPlayLoad() },
+        )
+
+    /** 已启用的平台里留 [capable] 的，按音乐源顺序排，[preferred] 里的排最前。 */
+    private suspend fun autoPlayProviders(capable: (ProviderInfo) -> Boolean, preferred: List<String> = emptyList()): List<ProviderInfo> {
+        val settings = settingsState.value
+        val list = app.repository.providers().filter { it.id in settings.aggregation.enabledProviders && capable(it) }
+        val order = settings.aggregation.priorityFor(list.map { it.id }).withIndex().associate { (index, id) -> id to index }
+        val rank = preferred.withIndex().associate { (index, id) -> id to index }
+        return list.sortedBy { order[it.id] ?: Int.MAX_VALUE }.sortedBy { rank[it.id] ?: Int.MAX_VALUE }
+    }
+
+    private enum class AutoPlayChart { Hot, New }
+
+    /** 榜单类：按音乐源顺序试支持榜单的平台，最多 [MAX_REQUEST_COLLECTION_ATTEMPTS] 个。榜单页当前的平台排最前。 */
+    private suspend fun autoPlayChart(chart: AutoPlayChart): AutoPlayLoad {
+        val settings = settingsState.value
+        val providers = autoPlayProviders({ it.topLists && it.topListSongs }, listOf(settings.chartsSource, settings.provider))
+        var last: AutoPlayLoad = AutoPlayLoad.Empty
+        for (provider in providers.take(MAX_REQUEST_COLLECTION_ATTEMPTS)) {
+            val load = autoPlayChartOn(provider, chart)
+            if (load is AutoPlayLoad.Loaded) return load
+            // 没网时每个平台都读不了：留着“暂时取不到”，外层才会重试
+            if (last !is AutoPlayLoad.Unavailable) last = load
+        }
+        return last
+    }
+
+    /**
+     * 某个平台的热歌榜 / 新歌榜。热歌榜直接用平台的热门单曲接口（就是它的官方热歌榜）；
+     * 新歌榜在榜单列表里按名称找，找不到就改放这个平台的热歌榜，保证有歌。
+     */
+    private suspend fun autoPlayChartOn(provider: ProviderInfo, chart: AutoPlayChart): AutoPlayLoad {
+        val cookie = cookieFor(provider.id)
+        val load = autoPlayNamedChart(provider, cookie, if (chart == AutoPlayChart.New) "新歌" else "热歌")
+        return if (load == AutoPlayLoad.Empty && chart == AutoPlayChart.New) autoPlayNamedChart(provider, cookie, "热歌") else load
+    }
+
+    /** [key] 是「热歌」或「新歌」：在平台的榜单列表里按名称找那张榜。热歌榜优先走热门单曲接口，对不上名字就取第一张。 */
+    private suspend fun autoPlayNamedChart(provider: ProviderInfo, cookie: String, key: String): AutoPlayLoad {
+        if (key == "热歌" && provider.hotSongs) {
+            return fetchSongs { app.repository.hotSongs(provider.id, cookie, AUTO_PLAY_CHART_LIMIT) }
+        }
+        val charts = autoPlayRequest(REQUEST_COLLECTION_SEARCH_TIMEOUT_MS) { app.repository.topLists(provider.id, cookie) }
+            .getOrElse { return it.toAutoPlayLoad() }
+        val chart = charts.firstOrNull { findAutoPlayChart(it, key) }
+            ?: if (key == "热歌") charts.firstOrNull() else null
+        // 新歌榜对不上名字时这里不取第一张，由调用方改放热歌榜
+        if (chart == null) return AutoPlayLoad.Empty
+        return fetchSongs { app.repository.topListSongs(provider.id, cookie, chart.id) }
+    }
+
+    /** 各平台榜单叫法不一样：正好叫「热歌榜」这类 → 以「热歌」开头 → 带着「热歌」，由紧到松地找。 */
+    private fun findAutoPlayChart(chart: TopList, key: String): Boolean {
+        val name = chart.name.trim()
+        return name == "${key}榜" || name.startsWith(key) || name.contains(key)
+    }
+
+    /** 收藏、最近播放：数据库里存的歌。 */
+    private suspend fun savedSongs(bucket: String): AutoPlayLoad {
+        val songs = withContext(Dispatchers.IO) {
+            app.database.dao().songsOnce(bucket).mapNotNull { runCatching { it.song(json) }.getOrNull() }
+        }
+        return if (songs.isEmpty()) AutoPlayLoad.Empty else AutoPlayLoad.Loaded(songs)
+    }
+
+    /** 自建歌单；歌单已经被删了算没内容。 */
+    private suspend fun localPlaylist(id: String): AutoPlayLoad {
+        val songs = withContext(Dispatchers.IO) {
+            if (libraryDao.playlistOnce(id) == null) {
+                emptyList()
+            } else {
+                libraryDao.entriesOnce(id).mapNotNull { runCatching { json.decodeFromString<Song>(it.payload) }.getOrNull() }
+            }
+        }
+        return if (songs.isEmpty()) AutoPlayLoad.Empty else AutoPlayLoad.Loaded(songs)
+    }
+
+    /** 本地音乐：和本地音乐页「播放全部」同一份，都是这台设备上读得到文件的歌，不用联网。 */
+    private suspend fun localMusic(): AutoPlayLoad {
+        // 本地音乐库是懒加载的：最多等 5 秒读完，和歌单导出一样
+        val index = withTimeoutOrNull(5_000) { app.localLibrary.index.first { it.loaded } }
+        val songs = index?.items.orEmpty().filter { it.onDevice }.map { it.song }
+        return if (songs.isEmpty()) AutoPlayLoad.Empty else AutoPlayLoad.Loaded(songs)
+    }
+
+    /** 「随便听听」的后台版：不看歌单页的界面状态，按平台顺序找第一个真能出歌的听歌模式。 */
+    private suspend fun quickListenQueue(): AutoPlayLoad {
+        val settings = settingsState.value
+        val providers = autoPlayProviders({ it.listeningModes }, listOf(settings.playlistsSource, settings.provider))
+        var last: AutoPlayLoad = AutoPlayLoad.Empty
+        for (provider in providers) {
+            val load = quickListenOn(provider)
+            if (load is AutoPlayLoad.Loaded) return load
+            // 有的是暂时取不到（没网）、有的是没内容（要登录）：留着“暂时取不到”，外层才会重试
+            if (load is AutoPlayLoad.Unavailable || last == AutoPlayLoad.Empty) last = load
+        }
+        return last
+    }
+
+    private suspend fun quickListenOn(provider: ProviderInfo): AutoPlayLoad {
+        val cookie = cookieFor(provider.id)
+        val modes = autoPlayRequest(REQUEST_COLLECTION_SEARCH_TIMEOUT_MS) { app.repository.listeningModes(provider.id, cookie) }
+            .getOrElse { return it.toAutoPlayLoad() }
+        // 未登录时部分模式直接不出歌：要登录的先跳过，和小组件的判断一样；再按顺序试几个
+        val candidates = quickListenCandidates(modes).filterNot { ModeStore.needsLogin(it, cookie) }.take(QUICK_LISTEN_TRIES)
+        var failure: AutoPlayLoad = AutoPlayLoad.Empty
+        for (mode in candidates) {
+            val queue = listeningFeedQueue(provider.id, mode, cookie)
+            if (queue.isSuccess) return AutoPlayLoad.Loaded(queue.getOrThrow(), ActiveFeed(provider.id, mode, cookie))
+            failure = queue.exceptionOrNull()?.toAutoPlayLoad() ?: failure
+        }
+        return failure
+    }
+
+    /** 指定听歌模式。 */
+    private suspend fun modeQueue(content: AutoPlayContent): AutoPlayLoad {
+        val mode = content.mode ?: return AutoPlayLoad.Empty
+        val provider = mode.source.ifBlank { content.provider }
+        val cookie = cookieFor(provider)
+        val queue = listeningFeedQueue(provider, mode, cookie)
+        if (queue.isSuccess) return AutoPlayLoad.Loaded(queue.getOrThrow(), ActiveFeed(provider, mode, cookie))
+        return queue.exceptionOrNull()?.toAutoPlayLoad() ?: AutoPlayLoad.Empty
+    }
+
+    /** 固定歌手 / 风格：和外部连续点歌同一套搜索，最多 [AUTO_PLAY_REQUEST_LIMIT] 首。搜不到时分不清是没网还是真没有，按暂时取不到处理。 */
+    private suspend fun requestedQueue(keyword: String, kind: SearchKind): AutoPlayLoad {
+        val query = keyword.trim()
+        val providers = requestQueueProviders(kind, "")
+        val tracks = if (providers.isEmpty()) emptyList() else requestCollectionTracks(query, kind, providers, AUTO_PLAY_REQUEST_LIMIT)
+        val songs = tracks.ifEmpty { requestSearchTracks(query, kind, "", AUTO_PLAY_REQUEST_LIMIT) }.map(::preferredSong)
+        return if (songs.isEmpty()) AutoPlayLoad.Unavailable("没有找到符合“$query”的歌曲") else AutoPlayLoad.Loaded(songs)
+    }
+
+    /** 「启动后播放」面板用：二级列表里的一项。歌单、榜单只用 [id] 和 [name]；听歌模式要带上整个 [mode] 才能起播。 */
+    data class AutoPlayPick(val id: String, val name: String, val detail: String = "", val mode: ListeningMode? = null)
+
+    /** 「启动后播放」面板用：各选项现在能不能选、能选哪些平台。 */
+    data class AutoPlayOptions(
+        val playlists: List<PlaylistEntity> = emptyList(),
+        val favoriteCount: Int = 0,
+        val historyCount: Int = 0,
+        val localSongs: Boolean = false,
+        val chartProviders: List<ProviderInfo> = emptyList(),
+        val modeProviders: List<ProviderInfo> = emptyList(),
+        val cloudProviders: List<ProviderInfo> = emptyList(),
+        val albumProviders: List<ProviderInfo> = emptyList(),
+    )
+
+    suspend fun autoPlayOptions(): AutoPlayOptions {
+        settingsReady.first { it }
+        val settings = settingsState.value
+        val playlists = withContext(Dispatchers.IO) { libraryDao.playlistsOnce() }
+        // 本地音乐库是懒加载的：最多等 3 秒读完，没扫过歌就当没有
+        val local = withTimeoutOrNull(3_000) { app.localLibrary.index.first { it.loaded } }
+        return AutoPlayOptions(
+            playlists = playlists,
+            favoriteCount = favorites.value.size,
+            historyCount = history.value.size,
+            localSongs = local?.items?.any { it.onDevice } == true,
+            chartProviders = autoPlayProviders({ it.topLists && it.topListSongs }, listOf(settings.chartsSource, settings.provider)),
+            modeProviders = autoPlayProviders({ it.listeningModes }, listOf(settings.playlistsSource, settings.provider)),
+            cloudProviders = autoPlayProviders({ it.userPlaylists && it.playlistSongs }).filter { cookieFor(it.id).isNotBlank() },
+            albumProviders = autoPlayProviders({ it.searchAlbum && it.albumSongs }, listOf(settings.provider)),
+        )
+    }
+
+    suspend fun autoPlayCharts(provider: String): Result<List<AutoPlayPick>> =
+        autoPlayRequest { app.repository.topLists(provider, cookieFor(provider)) }
+            .mapItems { AutoPlayPick(it.id, it.name, it.updateFrequency) }
+
+    suspend fun autoPlayModes(provider: String): Result<List<AutoPlayPick>> =
+        autoPlayRequest { app.repository.listeningModes(provider, cookieFor(provider)) }
+            .mapItems { AutoPlayPick(it.id, it.name, it.subtitle, it) }
+
+    suspend fun autoPlayCloudPlaylists(provider: String): Result<List<AutoPlayPick>> =
+        autoPlayRequest { app.repository.userPlaylists(provider, cookieFor(provider), 1, 100) }
+            .mapItems { AutoPlayPick(it.id, it.name, "${it.trackCount} 首") }
+
+    suspend fun autoPlayAlbums(provider: String, keyword: String): Result<List<AutoPlayPick>> =
+        autoPlayRequest { app.repository.searchAlbums(provider, cookieFor(provider), keyword) }
+            .mapItems { AutoPlayPick(it.id, it.name, it.creator) }
+
+    private fun <T, R> Result<List<T>>.mapItems(transform: (T) -> R): Result<List<R>> =
+        fold({ Result.success(it.map(transform)) }, { Result.failure(it) })
 
     fun openFromWidget(target: WidgetTarget) {
         _widgetTarget.value = target
@@ -6435,6 +6816,7 @@ class MusicViewModel(application: Application) : AndroidViewModel(application) {
 
     fun setStartupTab(route: String) = viewModelScope.launch { app.settings.startupTab(route) }
     fun setAutoPlayOnLaunch(value: Boolean) = viewModelScope.launch { app.settings.autoPlayOnLaunch(value) }
+    fun setAutoPlayContent(value: AutoPlayContent) = viewModelScope.launch { app.settings.autoPlayContent(value) }
     fun setAutoLyricsIdle(value: Boolean) = viewModelScope.launch { app.settings.autoLyricsIdle(value) }
     fun setAutoLyricsIdleSeconds(value: Int) = viewModelScope.launch { app.settings.autoLyricsIdleSeconds(value) }
     fun setSwcDoubleNextEnabled(value: Boolean) = viewModelScope.launch { app.settings.swcDoubleNextEnabled(value) }
@@ -7460,6 +7842,18 @@ private const val REQUEST_COLLECTION_SEARCH_TIMEOUT_MS = 6_000L
 private const val REQUEST_COLLECTION_LOAD_TIMEOUT_MS = 8_000L
 private const val MAX_REQUEST_COLLECTION_ATTEMPTS = 3
 private const val MAX_REQUEST_QUEUE_SIZE = 100
+
+/** 启动自动播放：换新类的内容过了这么久（亮屏时）重新取；取不到内容时按这些间隔退避重试，总时长不超过窗口。 */
+private const val AUTO_PLAY_FRESH_MS = 12L * 60 * 60 * 1000
+private const val AUTO_PLAY_RETRY_WINDOW_MS = 60_000L
+private val AUTO_PLAY_RETRY_DELAYS_MS = longArrayOf(2_000, 4_000, 8_000, 16_000, 30_000)
+/** 启动时等播放器连上的上限：冷启动慢的机器上服务要十几秒才起来，比亮屏、回前台用的 5 秒宽得多。 */
+private const val AUTO_PLAY_CONTROLLER_TIMEOUT_MS = 60_000L
+/** 取一次内容的总时限，要盖住外部连续点歌自己的几次请求；超了按暂时取不到处理。 */
+private const val AUTO_PLAY_LOAD_TIMEOUT_MS = 40_000L
+/** 和 MCP 连续点歌一样的队列长度；榜单取平台允许的最多条数。 */
+private const val AUTO_PLAY_REQUEST_LIMIT = 30
+private const val AUTO_PLAY_CHART_LIMIT = 200
 
 /** 直播断流重连：一分钟内最多重连两次，再断就停下留提示，免得一直重试。 */
 private const val LIVE_RETRY_WINDOW_MS = 60_000L
